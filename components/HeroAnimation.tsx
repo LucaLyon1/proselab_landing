@@ -1,6 +1,17 @@
 'use client'
 
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+
+// Reduced-motion preference. The server snapshot is false, so the first client
+// render matches the server HTML and React re-renders after hydration.
+const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
+function subscribeReducedMotion(onChange: () => void) {
+  const mq = window.matchMedia(REDUCED_MOTION_QUERY)
+  mq.addEventListener('change', onChange)
+  return () => mq.removeEventListener('change', onChange)
+}
+const getReducedMotion = () => window.matchMedia(REDUCED_MOTION_QUERY).matches
+const getServerReducedMotion = () => false
 
 const COLORS = {
   bg: '#E8DFCB',
@@ -699,11 +710,8 @@ function ProseLabHero() {
 export function HeroAnimation() {
   const wrapperRef = useRef<HTMLDivElement | null>(null)
   const [scale, setScale] = useState(1)
-  const [reduceMotion] = useState(() => {
-    if (typeof window === 'undefined') return false
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  })
-  const [time, setTime] = useState(() => (reduceMotion ? 2.0 : 0))
+  const reduceMotion = useSyncExternalStore(subscribeReducedMotion, getReducedMotion, getServerReducedMotion)
+  const [time, setTime] = useState(0)
   const rafRef = useRef<number | null>(null)
   const lastTsRef = useRef<number | null>(null)
 
@@ -743,7 +751,8 @@ export function HeroAnimation() {
     }
   }, [reduceMotion])
 
-  const ctxValue = useMemo(() => time, [time])
+  // With reduced motion, show the settled frame instead of animating.
+  const ctxValue = useMemo(() => (reduceMotion ? 2.0 : time), [reduceMotion, time])
 
   return (
     <div
