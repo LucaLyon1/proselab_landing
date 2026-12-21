@@ -18,6 +18,9 @@ export default function ProseAnalysisPage() {
   const [status, setStatus] = useState<
     "idle" | "loading" | "success" | "error"
   >("idle");
+  const [errorMessage, setErrorMessage] = useState(
+    "Something went wrong. Please try again.",
+  );
   const writeStartFired = useRef(false);
 
   const cyclePrompt = useCallback(() => {
@@ -53,6 +56,12 @@ export default function ProseAnalysisPage() {
     setStatus("loading");
     void trackWhopLead(email);
 
+    const fail = (message: string, reason: string) => {
+      setErrorMessage(message);
+      setStatus("error");
+      trackEvent("prose_submit_failed", { reason });
+    };
+
     try {
       const res = await fetch("/api/prose-analysis", {
         method: "POST",
@@ -62,16 +71,45 @@ export default function ProseAnalysisPage() {
           text: userText,
           prompt: PROMPTS[promptIndex],
         }),
+        // Give up before the server's 60 second limit so the visitor sees a
+        // message instead of a spinner that never resolves.
+        signal: AbortSignal.timeout(55000),
       });
-      const json = await res.json();
 
-      if (json.error) {
-        setStatus("error");
+      // A gateway timeout or crash can return a non-JSON body, so parse safely.
+      const json = (await res.json().catch(() => null)) as {
+        error?: unknown;
+      } | null;
+
+      if (!res.ok || !json || json.error) {
+        const serverMessage =
+          typeof json?.error === "string" && res.status < 500
+            ? json.error
+            : null;
+        if (res.status === 504 || res.status === 502) {
+          fail(
+            "This is taking longer than expected. Please try again in a moment.",
+            "timeout_" + res.status,
+          );
+        } else {
+          fail(
+            serverMessage ??
+              "Something went wrong sending your analysis. Please try again.",
+            "http_" + res.status,
+          );
+        }
       } else {
         setStatus("success");
+        trackEvent("prose_submit_succeeded");
       }
-    } catch {
-      setStatus("error");
+    } catch (err) {
+      const timedOut = err instanceof DOMException && err.name === "TimeoutError";
+      fail(
+        timedOut
+          ? "This is taking longer than expected. Please try again in a moment."
+          : "We could not reach the server. Please check your connection and try again.",
+        timedOut ? "client_timeout" : "network",
+      );
     }
   };
 
@@ -229,8 +267,8 @@ export default function ProseAnalysisPage() {
                   </button>
                 </form>
                 {status === "error" && (
-                  <p className="exit-modal-error">
-                    Something went wrong. Please try again.
+                  <p className="exit-modal-error" role="alert">
+                    {errorMessage}
                   </p>
                 )}
               </>
