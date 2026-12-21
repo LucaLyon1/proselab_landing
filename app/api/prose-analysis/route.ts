@@ -1,6 +1,11 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { LoopsClient } from 'loops';
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
+import {
+  isValidEmail,
+  parseModelJson,
+  toTraitList,
+} from '@/lib/model-json';
 
 const AUTHORS = [
   { name: 'Virginia Woolf', traits: 'Stream of consciousness, interior monologue, fluid sentence structure, lyrical prose, deep psychological interiority' },
@@ -51,17 +56,51 @@ Rules:
 - Keep traits to short phrases (2-5 words each)
 - Return ONLY the JSON object, no markdown, no code fences`;
 
-export async function POST(request: Request) {
-  const { email, text, prompt } = await request.json();
+// Give the Anthropic call plus the Loops send room to finish, and return a
+// JSON error before the platform gives up, so the page can show a message.
+export const maxDuration = 60;
 
-  if (!email) {
-    console.error('[prose-analysis] 400: missing email');
-    return NextResponse.json({ error: 'Email is required' }, { status: 400 });
+const MAX_TEXT_LENGTH = 20000;
+
+type AuthorMatch = { author?: unknown; traits?: unknown };
+type Analysis = {
+  primary?: AuthorMatch;
+  secondary?: AuthorMatch;
+  narrative?: unknown;
+};
+
+export async function POST(request: Request) {
+  let payload: { email?: unknown; text?: unknown; prompt?: unknown };
+  try {
+    payload = await request.json();
+  } catch {
+    return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
+  }
+
+  const email =
+    typeof payload.email === 'string' ? payload.email.trim() : '';
+  const text = typeof payload.text === 'string' ? payload.text.trim() : '';
+  const prompt = typeof payload.prompt === 'string' ? payload.prompt : '';
+
+  if (!isValidEmail(email)) {
+    console.error('[prose-analysis] 400: missing or invalid email');
+    return NextResponse.json(
+      { error: 'Please enter a valid email address' },
+      { status: 400 },
+    );
   }
 
   if (!text) {
     console.error('[prose-analysis] 400: missing text');
     return NextResponse.json({ error: 'Writing sample is required' }, { status: 400 });
+  }
+
+  if (text.length > MAX_TEXT_LENGTH) {
+    console.error('[prose-analysis] 400: text too long');
+    return NextResponse.json(
+      { error: 'Your writing sample is too long. Please keep it under 20,000 characters.' },
+      { status: 400 },
+    );
   }
 
   const loopsApiKey = process.env.LOOPS_API_KEY;
@@ -77,13 +116,34 @@ export async function POST(request: Request) {
     );
   }
 
-  const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+  if (!process.env.ANTHROPIC_API_KEY) {
+    console.error('[prose-analysis] 500: missing ANTHROPIC_API_KEY');
+    return NextResponse.json(
+      { error: 'Analysis is temporarily unavailable' },
+      { status: 500 },
+    );
+  }
+
+  // Bound the Anthropic call so a slow response becomes a clear JSON error
+  // rather than a platform timeout. Timeouts are not retried.
+  const anthropic = new Anthropic({
+    apiKey: process.env.ANTHROPIC_API_KEY,
+    timeout: 40000,
+    maxRetries: 1,
+  });
   const loops = new LoopsClient(loopsApiKey);
 
-  try {
-    // Upsert contact in Loops
-    await loops.updateContact({ email, properties: { userGroup: 'Prose Analysis' } });
+  // Saving the contact is best-effort: it runs after the response is sent and
+  // can never delay or fail the analysis email.
+  after(async () => {
+    try {
+      await loops.updateContact({ email, properties: { userGroup: 'Prose Analysis' } });
+    } catch (err) {
+      console.error('[prose-analysis] Loops contact update failed for ' + email + ':', err);
+    }
+  });
 
+  try {
     const message = await anthropic.messages.create({
       model: 'claude-sonnet-4-6',
       max_tokens: 1024,
@@ -91,17 +151,29 @@ export async function POST(request: Request) {
       messages: [
         {
           role: 'user',
-          content: `Here is the writing prompt they responded to:\n"${prompt}"\n\nHere is their writing:\n\n${text}`,
+          content: 'Here is the writing prompt they responded to:\n"' + prompt + '"\n\nHere is their writing:\n\n' + text,
         },
       ],
     });
 
-    const content = message.content[0];
-    if (content.type !== 'text') {
+    const textBlock = message.content.find((block) => block.type === 'text');
+    if (!textBlock || textBlock.type !== 'text') {
       throw new Error('Unexpected response type');
     }
 
-    const analysis = JSON.parse(content.text);
+    const analysis = parseModelJson<Analysis>(textBlock.text);
+    const primaryAuthor =
+      typeof analysis.primary?.author === 'string' ? analysis.primary.author.trim() : '';
+    const narrative =
+      typeof analysis.narrative === 'string' ? analysis.narrative.trim() : '';
+
+    if (!primaryAuthor || !narrative) {
+      throw new Error('Analysis response was missing the primary author or narrative');
+    }
+
+    const secondaryAuthor =
+      typeof analysis.secondary?.author === 'string' ? analysis.secondary.author.trim() : '';
+
     const demoDate = new Date().toLocaleDateString('en-GB', {
       day: 'numeric',
       month: 'long',
@@ -112,19 +184,19 @@ export async function POST(request: Request) {
       transactionalId,
       email,
       dataVariables: {
-        primaryAuthor: analysis.primary.author,
-        secondaryAuthor: analysis.secondary.author,
-        narrative: analysis.narrative,
-        primaryTraits: analysis.primary.traits.join(', '),
-        secondaryTraits: analysis.secondary.traits.join(', '),
+        primaryAuthor,
+        secondaryAuthor,
+        narrative,
+        primaryTraits: toTraitList(analysis.primary?.traits).join(', '),
+        secondaryTraits: toTraitList(analysis.secondary?.traits).join(', '),
         demoDate,
       },
     });
 
-    console.log(`[prose-analysis] sent to ${email} — matched ${analysis.primary.author}`);
+    console.log('[prose-analysis] sent to ' + email + ', matched ' + primaryAuthor);
     return NextResponse.json({ data: { ok: true } });
   } catch (err) {
-    console.error(`[prose-analysis] failed for ${email}:`, err);
+    console.error('[prose-analysis] failed for ' + email + ':', err);
     return NextResponse.json(
       { error: 'We could not send your analysis. Please try again.' },
       { status: 500 },

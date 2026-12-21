@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { LoopsClient } from "loops";
-import { NextResponse } from "next/server";
+import { NextResponse, after } from "next/server";
+import { isValidEmail, parseModelJson } from "@/lib/model-json";
 
 const ORIGINAL_PASSAGE =
   '"She had a perpetual sense, as she watched the taxi cabs, of being out, out, far out to sea and alone." — Virginia Woolf, Mrs Dalloway';
@@ -64,52 +65,45 @@ Rules:
 - Notes must reference the writer's actual text — do not write generic praise.
 - Return ONLY the raw JSON object. Do not include markdown code blocks, backticks, commentary, or any preamble.`;
 
-type Score = { category: string; score: number; note: string };
-type Analysis = { scores: Score[]; narrative: string; headline: string };
+// Give the Anthropic call plus the Loops send room to finish, and return a
+// JSON error before the platform gives up, so the page can show a message.
+export const maxDuration = 60;
 
-function parseAnalysisResponse(rawText: string): Analysis {
-  const stripFences = (value: string) =>
-    value
-      .trim()
-      .replace(/^```(?:json)?\s*/i, "")
-      .replace(/\s*```$/, "")
-      .trim();
+const MAX_TEXT_LENGTH = 20000;
 
-  const candidates = [stripFences(rawText)];
-
-  for (const candidate of candidates) {
-    try {
-      return JSON.parse(candidate) as Analysis;
-    } catch {
-      const firstBrace = candidate.indexOf("{");
-      const lastBrace = candidate.lastIndexOf("}");
-
-      if (firstBrace !== -1 && lastBrace > firstBrace) {
-        try {
-          return JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as Analysis;
-        } catch {
-          // Try the next candidate.
-        }
-      }
-    }
-  }
-
-  throw new Error(
-    `Anthropic response was not valid JSON: ${rawText.slice(0, 120)}`
-  );
-}
+type Score = { category?: unknown; score?: unknown; note?: unknown };
+type Analysis = { scores?: unknown; narrative?: unknown; headline?: unknown };
 
 export async function POST(request: Request) {
-  const { email, text } = await request.json();
+  let payload: { email?: unknown; text?: unknown };
+  try {
+    payload = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+  }
 
-  if (!email) {
-    console.error("[demo] 400: missing email");
-    return NextResponse.json({ error: "Email is required" }, { status: 400 });
+  const email = typeof payload.email === "string" ? payload.email.trim() : "";
+  const text = typeof payload.text === "string" ? payload.text.trim() : "";
+
+  if (!isValidEmail(email)) {
+    console.error("[demo] 400: missing or invalid email");
+    return NextResponse.json(
+      { error: "Please enter a valid email address" },
+      { status: 400 },
+    );
   }
 
   if (!text) {
     console.error("[demo] 400: missing text");
     return NextResponse.json({ error: "Rewrite is required" }, { status: 400 });
+  }
+
+  if (text.length > MAX_TEXT_LENGTH) {
+    console.error("[demo] 400: text too long");
+    return NextResponse.json(
+      { error: "Your rewrite is too long. Please keep it under 20,000 characters." },
+      { status: 400 },
+    );
   }
 
   const loopsApiKey = process.env.LOOPS_API_KEY;
@@ -123,16 +117,37 @@ export async function POST(request: Request) {
     );
   }
 
-  const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+  if (!process.env.ANTHROPIC_API_KEY) {
+    console.error("[demo] 500: missing ANTHROPIC_API_KEY");
+    return NextResponse.json(
+      { error: "Scoring is temporarily unavailable" },
+      { status: 500 },
+    );
+  }
+
+  // Bound the Anthropic call so a slow response becomes a clear JSON error
+  // rather than a platform timeout. Timeouts are not retried.
+  const anthropic = new Anthropic({
+    apiKey: process.env.ANTHROPIC_API_KEY,
+    timeout: 40000,
+    maxRetries: 1,
+  });
   const loops = new LoopsClient(loopsApiKey);
 
-  try {
-    // Upsert contact in Loops
-    await loops.updateContact({
-      email,
-      properties: { userGroup: "Extract Demo" },
-    });
+  // Saving the contact is best-effort: it runs after the response is sent and
+  // can never delay or fail the scorecard email.
+  after(async () => {
+    try {
+      await loops.updateContact({
+        email,
+        properties: { userGroup: "Extract Demo" },
+      });
+    } catch (err) {
+      console.error("[demo] Loops contact update failed for " + email + ":", err);
+    }
+  });
 
+  try {
     const message = await anthropic.messages.create({
       model: "claude-sonnet-4-6",
       max_tokens: 1024,
@@ -140,20 +155,41 @@ export async function POST(request: Request) {
       messages: [
         {
           role: "user",
-          content: `Here is the writer's rewrite of the Woolf passage:\n\n${text}`,
+          content:
+            "Here is the writer's rewrite of the Woolf passage:\n\n" + text,
         },
       ],
     });
 
-    const content = message.content[0];
-    if (content.type !== "text") {
+    const textBlock = message.content.find((block) => block.type === "text");
+    if (!textBlock || textBlock.type !== "text") {
       throw new Error("Unexpected response type");
     }
 
-    const analysis = parseAnalysisResponse(content.text);
+    const analysis = parseModelJson<Analysis>(textBlock.text);
+    const scores = (Array.isArray(analysis.scores) ? analysis.scores : [])
+      .map((s) => s as Score)
+      .filter(
+        (s) =>
+          typeof s.category === "string" &&
+          Number.isFinite(Number(s.score)),
+      )
+      .map((s) => ({
+        category: String(s.category),
+        score: Number(s.score),
+        note: typeof s.note === "string" ? s.note : "",
+      }));
+    const narrative =
+      typeof analysis.narrative === "string" ? analysis.narrative.trim() : "";
+    const headline =
+      typeof analysis.headline === "string" ? analysis.headline.trim() : "";
 
-    const scoreSummary = analysis.scores
-      .map((s) => `${s.category}: ${Math.round(s.score)}`)
+    if (scores.length === 0 || !narrative) {
+      throw new Error("Scorecard response was missing scores or narrative");
+    }
+
+    const scoreSummary = scores
+      .map((s) => s.category + ": " + Math.round(s.score))
       .join(" · ");
 
     const demoDate = new Date().toLocaleDateString("en-GB", {
@@ -162,11 +198,11 @@ export async function POST(request: Request) {
       year: "numeric",
     });
 
-    const highlights = analysis.scores
+    const highlights = scores
       .map((s) => {
         const category =
           s.category.charAt(0) + s.category.slice(1).toLowerCase();
-        return `<li><strong>${category} — ${Math.round(s.score)}.</strong> ${s.note}</li>`;
+        return "<li><strong>" + category + " — " + Math.round(s.score) + ".</strong> " + s.note + "</li>";
       })
       .join("");
 
@@ -174,16 +210,16 @@ export async function POST(request: Request) {
       transactionalId,
       email,
       dataVariables: {
-        summary: `${analysis.headline} ${analysis.narrative}`,
+        summary: (headline + " " + narrative).trim(),
         demoDate,
-        highlights: `<ul>${highlights}</ul>`,
+        highlights: "<ul>" + highlights + "</ul>",
       },
     });
 
-    console.log(`[demo] summary sent to ${email} — ${scoreSummary}`);
+    console.log("[demo] summary sent to " + email + ", " + scoreSummary);
     return NextResponse.json({ data: { ok: true } });
   } catch (err) {
-    console.error(`[demo] failed for ${email}:`, err);
+    console.error("[demo] failed for " + email + ":", err);
     return NextResponse.json(
       { error: "We could not send your scorecard. Please try again." },
       { status: 500 },
